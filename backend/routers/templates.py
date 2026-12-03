@@ -33,7 +33,7 @@ from services.data_filter import (
     parse_filter_conditions, parse_filter_with_llm,
     filter_data, map_columns, sort_data, sort_data_by_first_numeric_column,
     apply_numeric_filters, usable_numeric_filters, merge_numeric_filters,
-    _match_filter_column,
+    _match_filter_column, _nf_signature,
     _is_city_level_header,
     _is_province_level_header,
 )
@@ -253,12 +253,19 @@ def _safe_json_preview(obj: object, limit: int = 300) -> str:
         return str(obj)[:limit]
 
 
-def _require_numeric_filter_columns(user_req, filters, col_names):
+def _require_numeric_filter_columns(user_req, rules, resolved, source, col_names):
     if not user_req.strip():
         return
-    missing = [f["keyword"] for f in filters if not _match_filter_column(f["keyword"], col_names)]
-    if missing:
-        raise HTTPException(422, f"数值条件找不到对应模板列：{'、'.join(missing)}。未生成文件，请使用准确的模板列名。")
+    missing = [f["keyword"] for f in rules if not _match_filter_column(f["keyword"], col_names)]
+    if not missing:
+        return
+    # 模型可解释规则认不出的别称，但不得改阈值、漏掉条件，或借用一个已落地的条件蒙混过关。
+    if source == "llm" and len(rules) == len(resolved):
+        signature = lambda f: (_nf_signature(f), bool(f.get("has_unit")))
+        rule_signatures = {signature(f) for f in rules}
+        if len(rule_signatures) == len(rules) and rule_signatures == {signature(f) for f in resolved}:
+            return
+    raise HTTPException(422, f"数值条件找不到对应模板列：{'、'.join(missing)}。未生成文件，请使用准确的模板列名。")
 
 
 def _require_numeric_filter_rows(rows):
@@ -1741,7 +1748,6 @@ async def _fill_table_mode(t, tpl_info, db, user, source_file_ids=None, unit_ove
         logger.warning(f"[table_fill] 规则解析异常，降级为空条件: {e}")
         rule_filters = {}
     logger.info(f"[table_fill] parsed_conditions(rule)={_safe_json_preview(rule_filters, 500)}")
-    _require_numeric_filter_columns(user_req, rule_filters.get("numeric_filters") or [], col_names)
     
     # 检测多表格+多城市场景（如山东空气质量）
     tables_info = tpl_info.get("tables", []) if fmt == "docx" else []
@@ -2081,6 +2087,7 @@ async def _fill_table_mode(t, tpl_info, db, user, source_file_ids=None, unit_ove
         col_names,
     )
     _raw_numeric = rule_filters.get("numeric_filters") or []
+    _require_numeric_filter_columns(user_req, _raw_numeric, struct_numeric, _num_src, col_names)
     if _num_src == "llm":
         _desc = "、".join(
             "{} {} {}{}".format(f.get("keyword"), f.get("op"), f.get("value"), f.get("unit", ""))
@@ -2571,7 +2578,6 @@ async def _fill_table_with_llm_fallback(t, tpl_info, col_names, user_req, file_l
     # 旧实现把它放在提取之后串行执行，实测占 LLM 路径总耗时的 14%（B 用例 1.34s/9.8s）。
     # 这里提前起任务，和提取并行跑；后面再 await 结果。
     _rule_conditions = parse_filter_conditions(user_req)
-    _require_numeric_filter_columns(user_req, _rule_conditions.get("numeric_filters") or [], col_names)
 
     async def _parse_numeric_filters_async() -> List[Dict[str, Any]]:
         if not user_req:
@@ -2730,6 +2736,7 @@ async def _fill_table_with_llm_fallback(t, tpl_info, col_names, user_req, file_l
         _llm_nf,
         col_names,
     )
+    _require_numeric_filter_columns(user_req, parsed_conditions.get("numeric_filters") or [], numeric_filters, _num_src2, col_names)
     if numeric_filters:
         parsed_conditions["numeric_filters"] = numeric_filters
         if _num_src2 == "llm":

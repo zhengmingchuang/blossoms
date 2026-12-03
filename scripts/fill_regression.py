@@ -52,7 +52,9 @@ def verify(blob, template, expected=EXPECTED):
     first = rows.index(HEADERS)
     data = [r for r in rows[first + 1 :] if any(v is not None and str(v).strip() for v in r)]
     actual = {
-        str(row[0]).strip().removesuffix("市"): tuple(round(float(str(v).replace(",", "").rstrip("%")), 2) for v in row[1:])
+        str(row[0]).strip().removesuffix("市"): tuple(
+            round(float(str(v).replace(",", "").rstrip("%")), 2) if v not in (None, "") else None for v in row[1:]
+        )
         for row in data
     }
     if len(data) != len(expected) or actual != expected:
@@ -66,7 +68,42 @@ def run(client, password):
     response.raise_for_status()
     client.headers["Authorization"] = "Bearer " + response.json()["access_token"]
 
-    response = client.post("/api/documents/upload", files={"files": (SRC.name, SRC.read_bytes())})
+    file_id = upload_source(client, SRC.name, SRC.read_bytes())
+    workbook = load_workbook(SRC)
+    sheet = workbook.active
+    city_cell = next(cell for cell in sheet["A"] if str(cell.value).startswith("临江"))
+    sheet.cell(row=city_cell.row, column=5).value = None
+    partial = io.BytesIO()
+    workbook.save(partial)
+    partial_id = upload_source(client, "三市指标缺值样例.xlsx", partial.getvalue())
+
+    for template in TEMPLATES:
+        response = client.post("/api/templates/upload", files={"file": (template.name, template.read_bytes())})
+        response.raise_for_status()
+        template_id = response.json()["template_id"]
+        fill_and_verify(client, template, template_id, file_id, "", EXPECTED)
+        fill_and_verify(client, template, template_id, partial_id, "GDP 大于 2500 亿元",
+                        {"临江": (*EXPECTED["临江"][:-1], None)})
+        fill_and_verify(client, template, template_id, file_id, "GDP 大于 5000 亿元", "没有匹配的数据")
+        fill_and_verify(client, template, template_id, file_id,
+                        "GDP 大于 2500 亿元且财政收入大于 100 亿元", "财政收入")
+        model_result = {"filters": {"numeric_filters": [{
+            "keyword": "GDP(亿元)", "op": ">", "value": 2500, "unit": "亿", "has_unit": True,
+            "base_value": 2500 * 10**8,
+        }]}}
+        with patch("routers.templates.parse_filter_with_llm", return_value=model_result):
+            fill_and_verify(client, template, template_id, file_id, "地区生产总值大于2500亿元",
+                            {"临江": EXPECTED["临江"]})
+            fill_and_verify(client, template, template_id, file_id, "地区生产总值大于3000亿元", "地区生产总值")
+
+    history = client.get("/api/templates/history")
+    history.raise_for_status()
+    if history.json()["total"] != 3 * len(TEMPLATES):
+        raise ValueError("填报历史只应包含成功生成的文件")
+
+
+def upload_source(client, name, blob):
+    response = client.post("/api/documents/upload", files={"files": (name, blob)})
     response.raise_for_status()
     file_id = response.json()["files"][0]["file_id"]
     for _ in range(30):
@@ -81,34 +118,26 @@ def run(client, password):
     else:
         raise RuntimeError("等待测试数据解析超时")
 
-    for template in TEMPLATES:
-        response = client.post("/api/templates/upload", files={"file": (template.name, template.read_bytes())})
-        response.raise_for_status()
-        template_id = response.json()["template_id"]
-        response = client.post(f"/api/templates/{template_id}/fill", json={"source_file_ids": [file_id]})
-        response.raise_for_status()
-        verify(download(client, response.json()["task_id"]), template)
+    return file_id
 
-    fill_url = f"/api/templates/{template_id}/fill"
-    for requirement, expected in (
-        ("GDP 大于 2500 亿元", {"临江": EXPECTED["临江"]}),
-        ("GDP 大于 5000 亿元", "没有匹配的数据"),
-        ("GDP 大于 2500 亿元且财政收入大于 100 亿元", "财政收入"),
-    ):
-        client.put(f"/api/templates/{template_id}/requirement", json={"user_requirement": requirement}).raise_for_status()
-        response = client.post(fill_url, json={"source_file_ids": [file_id]})
-        if isinstance(expected, str):
-            if response.status_code != 422 or expected not in response.json().get("detail", ""):
-                raise ValueError(f"错误条件未被拦截：{requirement} -> {response.status_code} {response.text}")
-            print(f"[PASS] 拒绝生成：{requirement}")
-        else:
-            response.raise_for_status()
-            verify(download(client, response.json()["task_id"]), template, expected)
 
-    history = client.get("/api/templates/history")
-    history.raise_for_status()
-    if history.json()["total"] != len(TEMPLATES) + 1:
-        raise ValueError("填报历史只应包含成功生成的文件")
+def fill_and_verify(client, template, template_id, file_id, requirement, expected):
+    url = f"/api/templates/{template_id}"
+    client.put(f"{url}/requirement", json={"user_requirement": requirement}).raise_for_status()
+    response = client.post(f"{url}/fill", json={"source_file_ids": [file_id]})
+    if isinstance(expected, str):
+        if response.status_code != 422 or expected not in response.json().get("detail", ""):
+            raise ValueError(f"错误条件未被拦截：{requirement} -> {response.status_code} {response.text}")
+        print(f"[PASS] {template.suffix} 拒绝生成：{requirement}")
+        return
+
+    response.raise_for_status()
+    fill = response.json()
+    covered = 1 + sum(any(value is not None for value in col) for col in zip(*expected.values()))
+    metrics = (fill["total_rows"], fill["filled_count"], fill["accuracy"])
+    if metrics != (len(expected), covered, covered / len(HEADERS)):
+        raise ValueError(f"筛选后的统计不符：{metrics}（{requirement}）")
+    verify(download(client, fill["task_id"]), template, expected)
 
 
 def download(client, task_id):
