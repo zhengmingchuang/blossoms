@@ -253,6 +253,19 @@ def _safe_json_preview(obj: object, limit: int = 300) -> str:
         return str(obj)[:limit]
 
 
+def _require_numeric_filter_columns(user_req, filters, col_names):
+    if not user_req.strip():
+        return
+    missing = [f["keyword"] for f in filters if not _match_filter_column(f["keyword"], col_names)]
+    if missing:
+        raise HTTPException(422, f"数值条件找不到对应模板列：{'、'.join(missing)}。未生成文件，请使用准确的模板列名。")
+
+
+def _require_numeric_filter_rows(rows):
+    if not (any(rows.values()) if isinstance(rows, dict) else rows):
+        raise HTTPException(422, "按数值条件筛选后没有匹配的数据，未生成文件。请调整阈值或检查源数据单位。")
+
+
 def _calc_confidence(
     col_name: str,
     rows: list,
@@ -1728,6 +1741,7 @@ async def _fill_table_mode(t, tpl_info, db, user, source_file_ids=None, unit_ove
         logger.warning(f"[table_fill] 规则解析异常，降级为空条件: {e}")
         rule_filters = {}
     logger.info(f"[table_fill] parsed_conditions(rule)={_safe_json_preview(rule_filters, 500)}")
+    _require_numeric_filter_columns(user_req, rule_filters.get("numeric_filters") or [], col_names)
     
     # 检测多表格+多城市场景（如山东空气质量）
     tables_info = tpl_info.get("tables", []) if fmt == "docx" else []
@@ -2111,6 +2125,7 @@ async def _fill_table_mode(t, tpl_info, db, user, source_file_ids=None, unit_ove
             rows_data, _notes = apply_numeric_filters(rows_data, col_names, struct_numeric)
             for _n in _notes:
                 logger.info(f"[table_fill] {_n}")
+        _require_numeric_filter_rows(rows_data)
 
     # 7c. 排序（用户明确要求优先；否则按模板列顺序选第一列数值为主的列降序排序）
     sort_config = rule_filters.get("sort")
@@ -2223,44 +2238,17 @@ async def _fill_table_mode(t, tpl_info, db, user, source_file_ids=None, unit_ove
     _stage("写入模板", out_name)
     logger.info("[table_fill] 填充完成")
 
-    # 9. 计算统计
+    # 用最终填报的数据计算覆盖率与明细，不把筛掉的行计入结果。
+    result_rows = [row for group in rows_data.values() for row in group] if isinstance(rows_data, dict) else rows_data
     filled_cols = 0
-    if col_names:
-        all_check = mapped if mapped else []
-        if not all_check and isinstance(rows_data, dict):
-            for tbl_rows in rows_data.values():
-                all_check.extend(tbl_rows)
-        for c in col_names:
-            has_any = any(row.get(c) is not None and str(row.get(c, "")).strip() and str(row.get(c, "")) != "None" for row in all_check[:100]) if all_check else False
-            if has_any:
-                filled_cols += 1
-
-    accuracy = round(filled_cols / max(len(col_names), 1), 4) if col_names else 1.0
-
-    # 10. 保存映射记录
     db.query(TemplateMapping).filter(TemplateMapping.template_id == t.id).delete()
     details = []
     for cn in col_names:
         src_col = col_mapping.get(cn, cn)
-        # 检查映射后的数据中是否有该列的值
-        has_data = False
-        if mapped:
-            has_data = any(str(row.get(cn, "")).strip() for row in mapped[:10])
-        if not has_data and isinstance(rows_data, dict):
-            # 多表格模式，检查所有表格
-            for tbl_rows in rows_data.values():
-                if any(str(row.get(cn, "")).strip() for row in tbl_rows[:10]):
-                    has_data = True
-                    break
-        # 动态计算置信度：多维度加权评分
-        all_check_rows = mapped if mapped else []
-        if not all_check_rows and isinstance(rows_data, dict):
-            for tbl_rows in rows_data.values():
-                all_check_rows.extend(tbl_rows)
-        
         src_match_score = best_source.get("match_score", 0.7)
-        conf = _calc_confidence(cn, all_check_rows, col_mapping=col_mapping, match_score=src_match_score, mode="table")
+        conf = _calc_confidence(cn, result_rows, col_mapping=col_mapping, match_score=src_match_score, mode="table")
         has_data = conf > 0
+        filled_cols += int(has_data)
         is_weak = bool(best_source.get("weak_fallback"))
         if is_weak:
             conf = min(conf, _WEAK_FALLBACK_CONFIDENCE_CAP)
@@ -2285,7 +2273,7 @@ async def _fill_table_mode(t, tpl_info, db, user, source_file_ids=None, unit_ove
     return {
         "message": "表格填充完成", "template_id": t.id, "mode": "table_fill",
         "field_count": len(col_names), "filled_count": filled_cols,
-        "total_rows": total_rows, "accuracy": accuracy,
+        "total_rows": total_rows, "accuracy": round(filled_cols / len(col_names), 4) if col_names else 0.0,
         "output_file": out_name, "source_file": best_source.get("file_name", ""),
         "details": details,
         # 需要用户确认口径的列；为空表示本次填充没有歧义项（或已按 overrides 处理）
@@ -2583,6 +2571,7 @@ async def _fill_table_with_llm_fallback(t, tpl_info, col_names, user_req, file_l
     # 旧实现把它放在提取之后串行执行，实测占 LLM 路径总耗时的 14%（B 用例 1.34s/9.8s）。
     # 这里提前起任务，和提取并行跑；后面再 await 结果。
     _rule_conditions = parse_filter_conditions(user_req)
+    _require_numeric_filter_columns(user_req, _rule_conditions.get("numeric_filters") or [], col_names)
 
     async def _parse_numeric_filters_async() -> List[Dict[str, Any]]:
         if not user_req:
@@ -2837,6 +2826,7 @@ async def _fill_table_with_llm_fallback(t, tpl_info, col_names, user_req, file_l
         rows_data, _filter_notes = apply_numeric_filters(rows_data, col_names, numeric_filters)
         for _n in _filter_notes:
             logger.info(f"[table_fill] {_n}")
+        _require_numeric_filter_rows(rows_data)
 
     llm_batch_agreement = _compute_llm_multi_batch_agreement(rows_data, nb_nonempty)
     logger.info(

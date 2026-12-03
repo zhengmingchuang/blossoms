@@ -140,8 +140,10 @@
               <div class="mini-label">已填写</div>
             </div>
             <div class="mini-stat">
-              <div class="mini-num" style="color: #3a9e7a">{{ (fillResult.accuracy * 100).toFixed(0) }}%</div>
-              <div class="mini-label">填写率</div>
+              <div class="mini-num" style="color: #3a9e7a">
+                {{ fillResult.accuracy == null ? '—' : (fillResult.accuracy * 100).toFixed(0) + '%' }}
+              </div>
+              <div class="mini-label">填报覆盖率</div>
             </div>
             <div class="mini-stat">
               <div class="mini-num">{{ fillResult.elapsed_seconds }}s</div>
@@ -152,6 +154,7 @@
               <div class="mini-label">数据行</div>
             </div>
           </div>
+          <div class="source-hint">覆盖率仅表示有数据的列或字段占比，不代表数值正确率。</div>
           <div v-if="fillResult.source_file" class="source-hint">数据来源: {{ fillResult.source_file }}</div>
 
           <!-- 处理过程可视化：把「一共等了 15 秒」拆成可解释的几段。
@@ -193,9 +196,7 @@
           <div v-if="unitPending.length" class="unit-confirm">
             <div class="unit-confirm-head">
               <el-icon style="font-size: 14px"><InfoFilled /></el-icon>
-              <span>
-                {{ unitPending.length }} 列单位口径无法从数据判定，已按原值写入。请确认后重填：
-              </span>
+              <span> {{ unitPending.length }} 列单位口径无法从数据判定，已按原值写入。请确认后重填： </span>
             </div>
             <div v-for="u in unitPending" :key="u.column" class="unit-confirm-row">
               <div class="unit-confirm-col">
@@ -371,7 +372,7 @@
             <el-table-column prop="task_name" label="模板" show-overflow-tooltip min-width="140">
               <template #default="{ row }">{{ row.task_name.replace('填写: ', '') }}</template>
             </el-table-column>
-            <el-table-column prop="accuracy" label="填写率" width="70">
+            <el-table-column prop="accuracy" label="填报覆盖率" width="105">
               <template #default="{ row }"
                 ><span style="color: #3a9e7a; font-weight: 600"
                   >{{ (row.accuracy * 100).toFixed(0) }}%</span
@@ -526,9 +527,9 @@ const stageTotal = computed(() =>
     0.01,
   ).toFixed(1),
 )
-const stagePct = (s) => Math.max(((Number(s.seconds) || 0) / Number(stageTotal.value)) * 100, 2)
+const stagePct = s => Math.max(((Number(s.seconds) || 0) / Number(stageTotal.value)) * 100, 2)
 const STAGE_COLORS = ['#5b8ff9', '#5ad8a6', '#f6bd16', '#e8684a', '#9270ca', '#6dc8ec']
-const stageColor = (i) => STAGE_COLORS[i % STAGE_COLORS.length]
+const stageColor = i => STAGE_COLORS[i % STAGE_COLORS.length]
 /** 上一次填表用的模板与数据源，口径重填时复用，避免用户重选 */
 const lastFillMeta = ref({ tid: null, sourceIds: [] })
 /** 单位口径待确认项：{列名: 'as_declared' | 'as_base'} */

@@ -138,9 +138,9 @@
         <el-table-column label="用时" width="80">
           <template #default="{ row }">{{ row.elapsed ? row.elapsed + 's' : '-' }}</template>
         </el-table-column>
-        <el-table-column label="准确率" width="80">
+        <el-table-column label="填报覆盖率" width="105">
           <template #default="{ row }">{{
-            row.accuracy ? (row.accuracy * 100).toFixed(0) + '%' : '-'
+            row.accuracy == null ? '—' : (row.accuracy * 100).toFixed(0) + '%'
           }}</template>
         </el-table-column>
         <el-table-column prop="result_summary" label="结果" show-overflow-tooltip />

@@ -237,10 +237,9 @@ samples/template/区域经济指标汇总表.xlsx                              #
 samples/expected/期望结果.md                                        # 15 个数据格的期望值
 ```
 
-操作路径：登录 → 文档管理上传两份源文件 → 模板填报上传 xlsx 模板并选择数据源 → 下载结果比对期望值。
+操作路径与复现实验见 [样例演示](samples/README.md)。先只选 Excel 数据源，演示规则填报；再单独选叙事型公报，演示模型从段落抽数。
 
-**基线结果**（2026-10-31 实测，DeepSeek）：两种模板各 3 行 × 5 列 = 15 格**全部正确**，
-`accuracy=1.0`，单次填报约 2.5 秒。重新生成样例：`python scripts/make_samples.py --force`。
+安装后端依赖后，在仓库根目录运行 `python scripts/fill_regression.py`：不调用在线模型，下载 Excel / Word 结果并各自核对 3 行 × 5 列。界面的「填报覆盖率」表示有数据的列或字段占比，不是数值准确率。重新生成样例：`python scripts/make_samples.py --force`。
 
 ---
 
